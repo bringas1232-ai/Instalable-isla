@@ -1,10 +1,5 @@
 package com.islanote.overlay
 
-/**
- * Configuración exportada automáticamente desde Isla Note Web Studio.
- * Estos valores son el estado inicial; también puedes ajustar X, Y, Ancho y Alto
- * directamente dentro de la app en tu teléfono.
- */
 data class AppTagRule(
     val appId: String,
     val appName: String,
@@ -15,32 +10,31 @@ data class AppTagRule(
 )
 
 object IslandDefaults {
-    const val SHAPE = "split" // capsule | squircle | hyperbar | split
+    const val SHAPE = "capsule" // capsule | squircle | hyperbar | split
     const val MOUNT_STYLE = "floating" // floating | top-attached
     const val ANIMATION_PRESET = "elastic" // spring | elastic | liquid | pulse | instant
 
     const val BACKGROUND_COLOR = "#1714D7"
-    const val BACKGROUND_OPACITY = 10 // 0..100
-    const val NOTIFICATION_OPACITY = 34 // 10..100
+    const val BACKGROUND_OPACITY = 10
+    const val NOTIFICATION_OPACITY = 34
     const val BORDER_THICKNESS_DP = 1.0f
-    const val GLOW_INTENSITY = 78 // 0..100
-    const val GLASS_BLUR_PX = 6 // 0..40
+    const val GLOW_INTENSITY = 51
     const val BANNER_DURATION_SEC = 3
 
     const val IDLE_BORDER_MODE = "breathing" // off | solid | rgb | breathing | aurora
-    const val IDLE_BORDER_COLOR = "#38BDF8"
+    const val IDLE_BORDER_COLOR = "#3A5AF8"
     const val NOTIFY_OVERRIDE_BORDER = true
+    const val ADAPTIVE_APP_COLOR = true
 
     const val OFFSET_X_DP = 0
     const val OFFSET_Y_DP = 5
-    const val WIDTH_SCALE = 80 // 15..120
-    const val HEIGHT_SCALE = 100 // 40..140
+    const val WIDTH_SCALE = 80
+    const val HEIGHT_SCALE = 100
 
-    const val POWER_SAVER_MANUAL = false
+    const val POWER_SAVER_MANUAL = true
     const val AMOLED_BLACK_IN_SAVER = true
-    const val DISABLE_BLUR_IN_IDLE_SAVER = true
     const val AUTO_SAVER_ENABLED = true
-    const val AUTO_SAVER_TRIGGER = "percentage" // system | percentage
+    const val AUTO_SAVER_TRIGGER = "percentage"
     const val LOW_BATTERY_THRESHOLD = 20
 
     val EXCLUDED_PACKAGES: Set<String> = setOf("com.android.soundrecorder", "com.miui.securitycenter", "com.android.incallui", "com.spotify.music")
@@ -57,7 +51,7 @@ object IslandDefaults {
         "org.telegram.messenger" to AppTagRule(
             appId = "telegram",
             appName = "Telegram",
-            tagName = "Finanzas",
+            tagName = "Trabajo",
             colorHex = "#229ED9",
             style = "expanded",
             enabled = true
@@ -110,5 +104,31 @@ object IslandDefaults {
             style = "expanded",
             enabled = true
         )
+    )
+}
+
+data class VoiceCmdDefault(
+    val phrase: String,
+    val label: String,
+    val actionType: String,
+    val targetValue: String
+)
+
+object VoiceDefaults {
+    const val ENABLED = true
+    const val WAKE_WORD = "Bob"
+    const val WAKE_WORD_ENABLED = true
+    const val VOICE_GENDER = "male" // female | male
+
+    val COMMANDS: List<VoiceCmdDefault> = listOf(
+        VoiceCmdDefault("abre facebook", "Abrir Facebook", "open-app", "Facebook"),
+        VoiceCmdDefault("abre whatsapp", "Abrir WhatsApp", "open-app", "WhatsApp"),
+        VoiceCmdDefault("abre youtube", "Abrir YouTube", "open-app", "YouTube"),
+        VoiceCmdDefault("enciende linterna", "Encender linterna", "flashlight-on", ""),
+        VoiceCmdDefault("apaga linterna", "Apagar linterna", "flashlight-off", ""),
+        VoiceCmdDefault("abre wifi", "Abrir Wi-Fi", "wifi-panel", ""),
+        VoiceCmdDefault("modo silencio", "Activar silencio", "silent-mode", ""),
+        VoiceCmdDefault("sonido normal", "Sonido normal", "sound-normal", ""),
+        VoiceCmdDefault("borra notificaciones", "Borrar notificaciones", "clear-notifications", "")
     )
 }

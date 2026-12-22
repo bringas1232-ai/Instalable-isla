@@ -23,6 +23,7 @@ class IslandNotificationListener : NotificationListenerService() {
     )
 
     private val replyTargets = ConcurrentHashMap<String, ReplyActionTarget>()
+    private val contentIntents = ConcurrentHashMap<String, android.app.PendingIntent>()
 
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -57,6 +58,7 @@ class IslandNotificationListener : NotificationListenerService() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         val filter = IntentFilter().apply {
             addAction(ACTION_SEND_REPLY)
             addAction(ACTION_DISMISS_NOTIF)
@@ -65,7 +67,20 @@ class IslandNotificationListener : NotificationListenerService() {
         ContextCompat.registerReceiver(this, commandReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        instance = this
+        // Push already-unread notifications sitting in the shade when connected
+        try {
+            activeNotifications?.take(5)?.forEach { sbn ->
+                forwardNotification(sbn, popBanner = false)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onDestroy() {
+        if (instance === this) instance = null
         try {
             unregisterReceiver(commandReceiver)
         } catch (_: Exception) {
@@ -75,6 +90,10 @@ class IslandNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        forwardNotification(sbn, popBanner = true)
+    }
+
+    private fun forwardNotification(sbn: StatusBarNotification, popBanner: Boolean) {
         val pkg = sbn.packageName ?: return
         if (pkg == packageName) return
         if (sbn.isOngoing) return
@@ -93,14 +112,16 @@ class IslandNotificationListener : NotificationListenerService() {
         val style = rule?.style ?: "expanded"
         val tagName = rule?.tagName ?: ""
 
-        // Capture real RemoteInput reply action (WhatsApp, Telegram, SMS, Gmail, etc.)
         findReplyTarget(sbn.notification)?.let { target ->
             replyTargets[sbn.key] = target
         }
+        sbn.notification.contentIntent?.let { ci ->
+            contentIntents[sbn.key] = ci
+        }
 
         val timeLabel = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        val broadcast = Intent(IslandOverlayService.ACTION_INCOMING_NOTIF).apply {
-            setPackage(packageName)
+        val serviceIntent = Intent(this, IslandOverlayService::class.java).apply {
+            action = IslandOverlayService.ACTION_INCOMING_NOTIF
             putExtra(EXTRA_KEY, sbn.key)
             putExtra(EXTRA_PKG, pkg)
             putExtra(EXTRA_APP_NAME, appName)
@@ -111,13 +132,20 @@ class IslandNotificationListener : NotificationListenerService() {
             putExtra(EXTRA_TAG_NAME, tagName)
             putExtra(EXTRA_TIME, timeLabel)
             putExtra(EXTRA_CAN_REPLY, replyTargets.containsKey(sbn.key))
+            putExtra(EXTRA_POP_BANNER, popBanner)
         }
-        sendBroadcast(broadcast)
+        try {
+            if (IslandOverlayService.isRunning) {
+                startService(serviceIntent)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         replyTargets.remove(sbn.key)
+        contentIntents.remove(sbn.key)
     }
 
     private fun findReplyTarget(notification: Notification): ReplyActionTarget? {
@@ -156,6 +184,7 @@ class IslandNotificationListener : NotificationListenerService() {
     }
 
     companion object {
+        @Volatile var instance: IslandNotificationListener? = null
         const val ACTION_SEND_REPLY = "com.islanote.overlay.ACTION_SEND_REPLY"
         const val ACTION_DISMISS_NOTIF = "com.islanote.overlay.ACTION_DISMISS_NOTIF"
         const val ACTION_DISMISS_ALL = "com.islanote.overlay.ACTION_DISMISS_ALL"
@@ -170,6 +199,49 @@ class IslandNotificationListener : NotificationListenerService() {
         const val EXTRA_TAG_NAME = "tagName"
         const val EXTRA_TIME = "time"
         const val EXTRA_CAN_REPLY = "canReply"
+        const val EXTRA_POP_BANNER = "popBanner"
         const val EXTRA_REPLY_TEXT = "replyText"
+
+        fun replyDirectly(key: String, text: String) {
+            instance?.sendInlineReply(key, text)
+        }
+
+        fun dismissDirectly(key: String) {
+            instance?.let {
+                it.replyTargets.remove(key)
+                try { it.cancelNotification(key) } catch (_: Exception) {}
+            }
+        }
+
+        fun dismissAllDirectly(keys: List<String>) {
+            instance?.let { svc ->
+                keys.forEach { k ->
+                    svc.replyTargets.remove(k)
+                    svc.contentIntents.remove(k)
+                    try { svc.cancelNotification(k) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        fun openNotificationDirectly(context: Context, key: String, pkg: String) {
+            val pi = instance?.contentIntents?.get(key)
+            if (pi != null) {
+                try {
+                    pi.send()
+                    return
+                } catch (_: Exception) {
+                }
+            }
+            if (pkg.isNotEmpty()) {
+                try {
+                    val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(launch)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 }
