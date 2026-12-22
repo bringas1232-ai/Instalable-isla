@@ -1,0 +1,175 @@
+package com.islanote.overlay
+
+import android.app.Notification
+import android.app.RemoteInput
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Bundle
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+class IslandNotificationListener : NotificationListenerService() {
+
+    private data class ReplyActionTarget(
+        val pendingIntent: android.app.PendingIntent,
+        val remoteInput: RemoteInput
+    )
+
+    private val replyTargets = ConcurrentHashMap<String, ReplyActionTarget>()
+
+    private val commandReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_SEND_REPLY -> {
+                    val key = intent.getStringExtra(EXTRA_KEY) ?: return
+                    val text = intent.getStringExtra(EXTRA_REPLY_TEXT)?.trim() ?: return
+                    if (text.isEmpty()) return
+                    sendInlineReply(key, text)
+                }
+                ACTION_DISMISS_NOTIF -> {
+                    val key = intent.getStringExtra(EXTRA_KEY) ?: return
+                    replyTargets.remove(key)
+                    try {
+                        cancelNotification(key)
+                    } catch (_: Exception) {
+                    }
+                }
+                ACTION_DISMISS_ALL -> {
+                    val keys = intent.getStringArrayListExtra(EXTRA_KEYS) ?: return
+                    keys.forEach { key ->
+                        replyTargets.remove(key)
+                        try {
+                            cancelNotification(key)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val filter = IntentFilter().apply {
+            addAction(ACTION_SEND_REPLY)
+            addAction(ACTION_DISMISS_NOTIF)
+            addAction(ACTION_DISMISS_ALL)
+        }
+        ContextCompat.registerReceiver(this, commandReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(commandReceiver)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn == null) return
+        val pkg = sbn.packageName ?: return
+        if (pkg == packageName) return
+        if (sbn.isOngoing) return
+        if (IslandDefaults.EXCLUDED_PACKAGES.contains(pkg)) return
+
+        val rule = IslandDefaults.APP_RULES[pkg]
+        if (rule != null && (!rule.enabled || rule.style == "silent")) return
+
+        val extras = sbn.notification.extras ?: Bundle.EMPTY
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (title.isEmpty() && body.isEmpty()) return
+
+        val appName = rule?.appName ?: resolveAppLabel(pkg)
+        val colorHex = rule?.colorHex ?: "#FF6900"
+        val style = rule?.style ?: "expanded"
+        val tagName = rule?.tagName ?: ""
+
+        // Capture real RemoteInput reply action (WhatsApp, Telegram, SMS, Gmail, etc.)
+        findReplyTarget(sbn.notification)?.let { target ->
+            replyTargets[sbn.key] = target
+        }
+
+        val timeLabel = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val broadcast = Intent(IslandOverlayService.ACTION_INCOMING_NOTIF).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_KEY, sbn.key)
+            putExtra(EXTRA_PKG, pkg)
+            putExtra(EXTRA_APP_NAME, appName)
+            putExtra(EXTRA_TITLE, title.ifEmpty { appName })
+            putExtra(EXTRA_BODY, body)
+            putExtra(EXTRA_COLOR, colorHex)
+            putExtra(EXTRA_STYLE, style)
+            putExtra(EXTRA_TAG_NAME, tagName)
+            putExtra(EXTRA_TIME, timeLabel)
+            putExtra(EXTRA_CAN_REPLY, replyTargets.containsKey(sbn.key))
+        }
+        sendBroadcast(broadcast)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn == null) return
+        replyTargets.remove(sbn.key)
+    }
+
+    private fun findReplyTarget(notification: Notification): ReplyActionTarget? {
+        val actions = notification.actions ?: return null
+        for (action in actions) {
+            val inputs = action.remoteInputs ?: continue
+            val pi = action.actionIntent ?: continue
+            val textInput = inputs.firstOrNull { it.allowFreeFormInput }
+            if (textInput != null) {
+                return ReplyActionTarget(pi, textInput)
+            }
+        }
+        return null
+    }
+
+    private fun sendInlineReply(key: String, replyText: String) {
+        val target = replyTargets[key] ?: return
+        try {
+            val intent = Intent()
+            val bundle = Bundle().apply {
+                putCharSequence(target.remoteInput.resultKey, replyText)
+            }
+            RemoteInput.addResultsToIntent(arrayOf(target.remoteInput), intent, bundle)
+            target.pendingIntent.send(this, 0, intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun resolveAppLabel(pkg: String): String {
+        return try {
+            val ai = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(ai).toString()
+        } catch (_: Exception) {
+            pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    companion object {
+        const val ACTION_SEND_REPLY = "com.islanote.overlay.ACTION_SEND_REPLY"
+        const val ACTION_DISMISS_NOTIF = "com.islanote.overlay.ACTION_DISMISS_NOTIF"
+        const val ACTION_DISMISS_ALL = "com.islanote.overlay.ACTION_DISMISS_ALL"
+        const val EXTRA_KEY = "key"
+        const val EXTRA_KEYS = "keys"
+        const val EXTRA_PKG = "pkg"
+        const val EXTRA_APP_NAME = "appName"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_BODY = "body"
+        const val EXTRA_COLOR = "color"
+        const val EXTRA_STYLE = "style"
+        const val EXTRA_TAG_NAME = "tagName"
+        const val EXTRA_TIME = "time"
+        const val EXTRA_CAN_REPLY = "canReply"
+        const val EXTRA_REPLY_TEXT = "replyText"
+    }
+}
