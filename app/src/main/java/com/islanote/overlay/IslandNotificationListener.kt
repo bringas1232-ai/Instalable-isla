@@ -102,7 +102,7 @@ class IslandNotificationListener : NotificationListenerService() {
         if (sbn.isOngoing) return
         if (IslandDefaults.EXCLUDED_PACKAGES.contains(pkg)) return
 
-        val rule = IslandDefaults.APP_RULES[pkg]
+        val rule = resolveLiveRule(pkg)
         if (rule != null && (!rule.enabled || rule.style == "silent")) return
 
         val extras = sbn.notification.extras ?: Bundle.EMPTY
@@ -110,9 +110,9 @@ class IslandNotificationListener : NotificationListenerService() {
         val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (title.isEmpty() && body.isEmpty()) return
 
-        val appName = rule?.appName ?: resolveAppLabel(pkg)
-        val colorHex = rule?.colorHex ?: "#FF6900"
-        val style = rule?.style ?: "expanded"
+        val appName = rule?.appName?.ifEmpty { resolveAppLabel(pkg) } ?: resolveAppLabel(pkg)
+        val colorHex = rule?.colorHex?.ifEmpty { "#E5732D" } ?: "#E5732D"
+        val style = rule?.style?.ifEmpty { "expanded" } ?: "expanded"
         val tagName = rule?.tagName ?: ""
 
         findReplyTarget(sbn.notification)?.let { target ->
@@ -143,6 +143,53 @@ class IslandNotificationListener : NotificationListenerService() {
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun resolveLiveRule(pkg: String): AppTagRule? {
+        try {
+            val prefs = getSharedPreferences(IslandOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
+            val tagsRaw = prefs.getString("customTagsJson", null)
+            val tagColors = mutableMapOf<String, String>()
+            val tagStyles = mutableMapOf<String, String>()
+            val tagNames = mutableMapOf<String, String>()
+            if (!tagsRaw.isNullOrEmpty()) {
+                val tArr = org.json.JSONArray(tagsRaw)
+                for (i in 0 until tArr.length()) {
+                    val o = tArr.getJSONObject(i)
+                    val id = o.optString("id", "")
+                    if (id.isNotEmpty()) {
+                        tagNames[id] = o.optString("name", "")
+                        tagColors[id] = o.optString("color", "#E5732D")
+                        tagStyles[id] = o.optString("style", "expanded")
+                    }
+                }
+            }
+            val rulesRaw = prefs.getString("appRulesJson", null)
+            if (!rulesRaw.isNullOrEmpty()) {
+                val rArr = org.json.JSONArray(rulesRaw)
+                for (i in 0 until rArr.length()) {
+                    val o = rArr.getJSONObject(i)
+                    val rPkg = o.optString("pkg", "").trim()
+                    val rName = o.optString("appName", "").trim().lowercase(Locale.ROOT)
+                    val matchesPkg = rPkg.isNotEmpty() && rPkg.equals(pkg, ignoreCase = true)
+                    val matchesName = rPkg.isEmpty() && rName.isNotEmpty() && pkg.lowercase(Locale.ROOT).contains(rName)
+                    if (matchesPkg || matchesName) {
+                        val tid = o.optString("tagId", "")
+                        return AppTagRule(
+                            appId = rPkg.ifEmpty { rName },
+                            appName = o.optString("appName", resolveAppLabel(pkg)),
+                            tagName = tagNames[tid] ?: "",
+                            colorHex = o.optString("color", "").ifEmpty { tagColors[tid] ?: "#E5732D" },
+                            style = o.optString("style", "").ifEmpty { tagStyles[tid] ?: "expanded" },
+                            enabled = o.optBoolean("enabled", true),
+                            pkg = pkg
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return IslandDefaults.APP_RULES[pkg]
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

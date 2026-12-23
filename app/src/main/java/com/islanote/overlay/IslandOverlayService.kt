@@ -127,11 +127,18 @@ class IslandOverlayService : Service() {
 
     // Xiaomi HyperOS native island collision state
     private var avoidHyperIsland = IslandDefaults.AVOID_HYPER_ISLAND
-    private var hyperCollisionMode = "hide" // "hide" | "offset"
-    private var hyperCollisionOffsetDp = 46
+    private var hyperCollisionMode = "right" // "hide" | "right" | "left"
+    private var hyperSideWidthDp = 34
+    private var hyperSideHeightDp = 34
+    private var hyperSideRadiusPct = 100
+    private var hyperSideOffsetXDp = 108
+    private var hyperSideOffsetYDp = 8
     private var xiaomiIslandActive = false
     private var testCollisionActive = false
     private var testCollisionRunnable: Runnable? = null
+
+    private var activeWindowManager: WindowManager? = null
+    private var currentWindowType: Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
     // Horizontal draggable bubble / top-bar state
     private var hMode = "camera" // camera | bubble | top-bar
@@ -195,6 +202,7 @@ class IslandOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        liveInstance = this
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         loadSavedPreferences()
@@ -210,6 +218,59 @@ class IslandOverlayService : Service() {
         handler.postDelayed(appPollRunnable, 1400L)
         if (voiceEnabled && voiceWakeEnabled) {
             scheduleWakeListening(2200L)
+        }
+    }
+
+    fun reloadNow(directBgHex: String? = null) {
+        handler.post {
+            loadSavedPreferences()
+            loadVoicePreferences()
+            if (directBgHex != null && Regex("^#[0-9a-fA-F]{6}$").matches(directBgHex)) {
+                bgColorHex = directBgHex.uppercase(Locale.ROOT)
+            }
+            if (!adaptiveAppColorEnabled) {
+                adaptiveAppColorHex = null
+                lastForegroundPkg = null
+            }
+            if (voiceEnabled && voiceWakeEnabled) {
+                scheduleWakeListening(1800L)
+            } else {
+                stopWakeListeningLoop()
+            }
+            recomputePowerSaver()
+            restartSpinSpeed()
+            applyXiaomiCollisionVisuals()
+            renderState(animate = false)
+            if (::rootContainer.isInitialized) {
+                rootContainer.invalidate()
+                rootContainer.postInvalidateOnAnimation()
+            }
+        }
+    }
+
+    fun onAccessibilityOverlayChanged() {
+        handler.post {
+            if (!isRunning || !::rootContainer.isInitialized) return@post
+            val wantType = if (IslandAccessibilityService.instance != null) {
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            } else {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            }
+            if (wantType != currentWindowType) {
+                removeOverlayViewsSafe()
+                buildOverlayViews()
+                renderState(animate = false)
+            }
+        }
+    }
+
+    private fun removeOverlayViewsSafe() {
+        val wm = activeWindowManager ?: windowManager
+        if (::rootContainer.isInitialized) {
+            try { wm.removeView(rootContainer) } catch (_: Exception) {}
+        }
+        if (::dismissBackdrop.isInitialized) {
+            try { wm.removeView(dismissBackdrop) } catch (_: Exception) {}
         }
     }
 
@@ -240,6 +301,10 @@ class IslandOverlayService : Service() {
                 restartSpinSpeed()
                 applyXiaomiCollisionVisuals()
                 renderState(animate = false)
+                if (::rootContainer.isInitialized) {
+                    rootContainer.invalidate()
+                    rootContainer.postInvalidateOnAnimation()
+                }
             }
             ACTION_XIAOMI_ISLAND_STATE -> {
                 val active = intent?.getBooleanExtra("active", false) ?: false
@@ -282,6 +347,7 @@ class IslandOverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        if (liveInstance === this) liveInstance = null
         currentBannerRunnable?.let { handler.removeCallbacks(it) }
         testCollisionRunnable?.let { handler.removeCallbacks(it) }
         wakeRetryRunnable?.let { handler.removeCallbacks(it) }
@@ -297,18 +363,7 @@ class IslandOverlayService : Service() {
             unregisterReceiver(systemReceiver)
         } catch (_: Exception) {
         }
-        if (::rootContainer.isInitialized) {
-            try {
-                windowManager.removeView(rootContainer)
-            } catch (_: Exception) {
-            }
-        }
-        if (::dismissBackdrop.isInitialized) {
-            try {
-                windowManager.removeView(dismissBackdrop)
-            } catch (_: Exception) {
-            }
-        }
+        removeOverlayViewsSafe()
         super.onDestroy()
     }
 
@@ -320,6 +375,11 @@ class IslandOverlayService : Service() {
         if (nowLandscape != isLandscape) {
             isLandscape = nowLandscape
             if (isLandscape) {
+                // Always reset back to punch-hole camera whenever entering horizontal mode
+                hMode = "camera"
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString("hMode", "camera")
+                    .apply()
                 collapseIsland(clearPending = false)
             }
             renderState(animate = false)
@@ -357,7 +417,8 @@ class IslandOverlayService : Service() {
         widthScale = p.getInt("widthScale", IslandDefaults.WIDTH_SCALE)
         heightScale = p.getInt("heightScale", IslandDefaults.HEIGHT_SCALE)
         mountStyle = p.getString("mountStyle", IslandDefaults.MOUNT_STYLE) ?: IslandDefaults.MOUNT_STYLE
-        shape = p.getString("shape", IslandDefaults.SHAPE) ?: IslandDefaults.SHAPE
+        val savedShape = p.getString("shape", IslandDefaults.SHAPE) ?: IslandDefaults.SHAPE
+        shape = if (savedShape == "hyperbar") "hyperbar" else "capsule"
         animPreset = p.getString("animPreset", IslandDefaults.ANIMATION_PRESET) ?: IslandDefaults.ANIMATION_PRESET
         bgColorHex = p.getString("bgColorHex", IslandDefaults.BACKGROUND_COLOR) ?: IslandDefaults.BACKGROUND_COLOR
         bgOpacity = p.getInt("bgOpacity", IslandDefaults.BACKGROUND_OPACITY)
@@ -373,8 +434,13 @@ class IslandOverlayService : Service() {
         hBubbleX = p.getInt("hBubbleX", 10)
         hBubbleY = p.getInt("hBubbleY", 120)
         avoidHyperIsland = p.getBoolean("avoidHyperIsland", IslandDefaults.AVOID_HYPER_ISLAND)
-        hyperCollisionMode = p.getString("hyperCollisionMode", "hide") ?: "hide"
-        hyperCollisionOffsetDp = p.getInt("hyperCollisionOffsetDp", 46).coerceIn(28, 96)
+        val rawColMode = p.getString("hyperCollisionMode", "right") ?: "right"
+        hyperCollisionMode = if (rawColMode == "hide" || rawColMode == "left" || rawColMode == "right") rawColMode else "right"
+        hyperSideWidthDp = p.getInt("hyperSideWidthDp", 34).coerceIn(18, 140)
+        hyperSideHeightDp = p.getInt("hyperSideHeightDp", 34).coerceIn(18, 56)
+        hyperSideRadiusPct = p.getInt("hyperSideRadiusPct", 100).coerceIn(15, 100)
+        hyperSideOffsetXDp = p.getInt("hyperSideOffsetXDp", 108).coerceIn(40, 185)
+        hyperSideOffsetYDp = p.getInt("hyperSideOffsetYDp", 8).coerceIn(0, 72)
         manualPowerSaver = p.getBoolean("manualPowerSaver", IslandDefaults.POWER_SAVER_MANUAL)
         amoledInSaver = p.getBoolean("amoledInSaver", IslandDefaults.AMOLED_BLACK_IN_SAVER)
         autoSaverEnabled = p.getBoolean("autoSaverEnabled", IslandDefaults.AUTO_SAVER_ENABLED)
@@ -513,10 +579,22 @@ class IslandOverlayService : Service() {
         updateIslandColors()
     }
 
+    private fun resolveOverlayWm(): Pair<WindowManager, Int> {
+        val a11y = IslandAccessibilityService.instance
+        if (a11y != null) {
+            val a11yWm = a11y.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            return a11yWm to WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
+        return windowManager to WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildOverlayViews() {
+        val (wm, winType) = resolveOverlayWm()
+        activeWindowManager = wm
+        currentWindowType = winType
+
         // 1. Add transparent click-outside backdrop FIRST so it stays permanently BELOW the island!
-        //    Never remove & re-add rootContainer (which broke clicks on HyperOS).
         dismissBackdrop = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             visibility = View.GONE
@@ -525,18 +603,28 @@ class IslandOverlayService : Service() {
         backdropParams = WindowManager.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            winType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        windowManager.addView(dismissBackdrop, backdropParams)
+        try {
+            wm.addView(dismissBackdrop, backdropParams)
+        } catch (_: Exception) {
+            activeWindowManager = windowManager
+            currentWindowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            backdropParams.type = currentWindowType
+            try { windowManager.addView(dismissBackdrop, backdropParams) } catch (_: Exception) {}
+        }
 
         // 2. Add the Dynamic Island container ONCE permanently on top
         rootContainer = IslandFrameView(this).apply {
@@ -581,16 +669,20 @@ class IslandOverlayService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
-                    if (isLandscape && !draggingH && hypot(dx.toDouble(), dy.toDouble()) > dp(10)) {
+                    if (isLandscape && !draggingH && hypot(dx.toDouble(), dy.toDouble()) > dp(6)) {
                         draggingH = true
                         v.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
-                        hMode = "bubble"
-                        layoutParams.gravity = Gravity.TOP or Gravity.START
-                        if (origWinX == 0 && origWinY == 0) {
-                            val dm = resources.displayMetrics
+                        val wasTopBar = hMode == "top-bar"
+                        val dm = resources.displayMetrics
+                        if (hMode == "camera") {
                             origWinX = dp(9)
                             origWinY = (dm.heightPixels / 2) - (layoutParams.height / 2)
+                        } else if (wasTopBar) {
+                            origWinX = (dm.widthPixels / 2) - (layoutParams.width / 2)
+                            origWinY = layoutParams.y
                         }
+                        hMode = "bubble"
+                        layoutParams.gravity = Gravity.TOP or Gravity.START
                     }
                     if (draggingH) {
                         val dm = resources.displayMetrics
@@ -600,7 +692,7 @@ class IslandOverlayService : Service() {
                         layoutParams.y = ny
                         hBubbleX = nx
                         hBubbleY = ny
-                        try { windowManager.updateViewLayout(rootContainer, layoutParams) } catch (_: Exception) {}
+                        try { (activeWindowManager ?: windowManager).updateViewLayout(rootContainer, layoutParams) } catch (_: Exception) {}
                         true
                     } else true
                 }
@@ -609,14 +701,14 @@ class IslandOverlayService : Service() {
                     if (draggingH) {
                         draggingH = false
                         val dm = resources.displayMetrics
-                        val nearTop = layoutParams.y <= dp(22)
+                        val nearTop = layoutParams.y <= dp(18)
                         val nearCam = layoutParams.x <= dp(24) && abs(layoutParams.y + layoutParams.height / 2 - dm.heightPixels / 2) <= dp(44)
                         hMode = when {
                             nearTop -> "top-bar"
                             nearCam -> "camera"
                             else -> "bubble"
                         }
-                        if (hMode == "top-bar") hBubbleY = 0
+                        if (hMode == "top-bar") hBubbleY = if (currentWindowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) 0 else dp(10)
                         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                             .putString("hMode", hMode)
                             .putInt("hBubbleX", hBubbleX)
@@ -643,8 +735,8 @@ class IslandOverlayService : Service() {
 
         layoutParams = WindowManager.LayoutParams(
             dp(142),
-            dp(34),
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dp(36),
+            currentWindowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -662,13 +754,20 @@ class IslandOverlayService : Service() {
             }
         }
 
-        windowManager.addView(rootContainer, layoutParams)
+        try {
+            (activeWindowManager ?: windowManager).addView(rootContainer, layoutParams)
+        } catch (_: Exception) {
+            currentWindowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            activeWindowManager = windowManager
+            layoutParams.type = currentWindowType
+            try { windowManager.addView(rootContainer, layoutParams) } catch (_: Exception) {}
+        }
     }
 
     private fun effectiveTargetY(isTop: Boolean): Int {
         val base = if (isTop) 0 else dp(offsetY.coerceAtLeast(0))
-        return if (!isLandscape && isCollisionTriggered() && hyperCollisionMode == "offset") {
-            base + dp(hyperCollisionOffsetDp)
+        return if (!isLandscape && isCollisionTriggered() && (hyperCollisionMode == "left" || hyperCollisionMode == "right")) {
+            dp(hyperSideOffsetYDp)
         } else base
     }
 
@@ -696,7 +795,7 @@ class IslandOverlayService : Service() {
             backdropParams.flags or nt
         }
         try {
-            windowManager.updateViewLayout(dismissBackdrop, backdropParams)
+            (activeWindowManager ?: windowManager).updateViewLayout(dismissBackdrop, backdropParams)
         } catch (_: Exception) {
         }
     }
@@ -710,7 +809,7 @@ class IslandOverlayService : Service() {
             layoutParams.flags or flag
         }
         try {
-            windowManager.updateViewLayout(rootContainer, layoutParams)
+            (activeWindowManager ?: windowManager).updateViewLayout(rootContainer, layoutParams)
         } catch (_: Exception) {
         }
     }
@@ -888,21 +987,9 @@ class IslandOverlayService : Service() {
     }
 
     private fun getShapeRadiusDp(mode: String): Float = when (mode) {
-        "expanded" -> when (shape) {
-            "hyperbar" -> 18f
-            "squircle" -> 24f
-            else -> 28f
-        }
-        "notif" -> when (shape) {
-            "hyperbar" -> 14f
-            "squircle" -> 20f
-            else -> 30f
-        }
-        else -> when (shape) {
-            "squircle" -> 14f
-            "hyperbar" -> 10f
-            else -> 18f
-        }
+        "expanded" -> if (shape == "hyperbar") 16f else 28f
+        "notif" -> if (shape == "hyperbar") 12f else 30f
+        else -> if (shape == "hyperbar") 8f else 999f
     }
 
     private fun animateWindowSize(targetW: Int, targetH: Int, targetX: Int, targetY: Int, targetR: Float, animate: Boolean) {
@@ -924,7 +1011,7 @@ class IslandOverlayService : Service() {
             rootContainer.cornerRadiusPx = targetR
             rootContainer.invalidate()
             try {
-                windowManager.updateViewLayout(rootContainer, layoutParams)
+                (activeWindowManager ?: windowManager).updateViewLayout(rootContainer, layoutParams)
             } catch (_: Exception) {
             }
             return
@@ -948,7 +1035,7 @@ class IslandOverlayService : Service() {
                 rootContainer.cornerRadiusPx = (startR + (targetR - startR) * f).coerceAtLeast(0f)
                 rootContainer.invalidate()
                 try {
-                    windowManager.updateViewLayout(rootContainer, layoutParams)
+                    (activeWindowManager ?: windowManager).updateViewLayout(rootContainer, layoutParams)
                 } catch (_: Exception) {
                 }
             }
@@ -967,6 +1054,8 @@ class IslandOverlayService : Service() {
             val banner = activeBanner
             when {
                 isExpanded -> {
+                    rootContainer.pillVisualHeightPx = 0f
+                    rootContainer.alignPillTop = false
                     setBackdropActive(true)
                     contentHolder.addView(buildExpandedPanel())
                     val targetW = dp(316).coerceAtMost(dm.widthPixels - dp(24))
@@ -984,6 +1073,8 @@ class IslandOverlayService : Service() {
                     animateWindowSize(targetW, targetH, targetX, targetY, dpF(getShapeRadiusDp("expanded")), animate)
                 }
                 banner != null -> {
+                    rootContainer.pillVisualHeightPx = 0f
+                    rootContainer.alignPillTop = false
                     setBackdropActive(true)
                     contentHolder.addView(buildIncomingBanner(banner))
                     val targetW = dp(296).coerceAtMost(dm.widthPixels - dp(24))
@@ -1005,14 +1096,21 @@ class IslandOverlayService : Service() {
                     val unread = latestUnread()
                     val (w, h, x, y) = when (hMode) {
                         "bubble" -> arrayOf(dp(68), dp(30), hBubbleX.coerceIn(dp(4), dm.widthPixels - dp(72)), hBubbleY.coerceIn(dp(4), dm.heightPixels - dp(34)))
-                        "top-bar" -> arrayOf(dp(116), dp(22), 0, 0)
+                        "top-bar" -> arrayOf(
+                            dp(120),
+                            dp(if (currentWindowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) 22 else 40),
+                            0,
+                            if (currentWindowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) 0 else dp(10)
+                        )
                         else -> arrayOf(dp(32), dp(if (unread != null) 58 else 46), dp(9), 0)
                     }
+                    rootContainer.pillVisualHeightPx = if (hMode == "top-bar" && currentWindowType != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) dpF(20f) else 0f
+                    rootContainer.alignPillTop = (hMode == "top-bar")
                     if (unread != null) {
                         val dot = View(this).apply {
                             background = GradientDrawable().apply {
                                 shape = GradientDrawable.OVAL
-                                setColor(safeParseColor(unread.colorHex, Color.parseColor("#FF6900")))
+                                setColor(safeParseColor(unread.colorHex, Color.parseColor("#E5732D")))
                             }
                         }
                         val grav = if (hMode == "camera") Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL else Gravity.CENTER
@@ -1033,50 +1131,82 @@ class IslandOverlayService : Service() {
         when {
             isExpanded -> {
                 rootContainer.pillVisualHeightPx = 0f
+                rootContainer.alignPillTop = false
                 setBackdropActive(true)
                 contentHolder.addView(buildExpandedPanel())
                 val targetW = dp(if (mountStyle == "top-attached") 336 else 322)
-                val targetH = dp(if (history.isEmpty()) 182 else 348)
-                val targetY = effectiveTargetY(isTop = mountStyle == "top-attached")
+                val targetH = dp(if (history.isEmpty()) 228 else 388)
+                val targetY = if (mountStyle == "top-attached") 0 else dp(offsetY.coerceAtLeast(0))
                 animateWindowSize(targetW, targetH, 0, targetY, dpF(getShapeRadiusDp("expanded")), animate)
             }
             banner != null -> {
                 rootContainer.pillVisualHeightPx = 0f
+                rootContainer.alignPillTop = false
                 setBackdropActive(true)
                 contentHolder.addView(buildIncomingBanner(banner))
                 val targetW = dp(if (mountStyle == "top-attached") 304 else 278)
                 val targetH = dp(126)
-                val targetY = effectiveTargetY(isTop = mountStyle == "top-attached")
+                val targetY = if (mountStyle == "top-attached") 0 else dp(offsetY.coerceAtLeast(0))
                 animateWindowSize(targetW, targetH, 0, targetY, dpF(getShapeRadiusDp("notif")), animate)
             }
             else -> {
                 setBackdropActive(false)
                 val unread = latestUnread()
-                val visualW = (142 * (widthScale / 100f)).toInt().coerceAtLeast(36)
-                val visualH = (28 * (heightScale / 100f)).toInt().coerceAtLeast(14)
-                val touchH = visualH.coerceAtLeast(36)
-                rootContainer.pillVisualHeightPx = if (touchH > visualH) dpF(visualH.toFloat()) else 0f
-                if (unread != null) {
-                    val dotPx = dp(if (visualH < 20) 6 else 10)
-                    val dot = View(this).apply {
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(safeParseColor(unread.colorHex, Color.parseColor("#E5732D")))
-                        }
+                val sideModeActive = isCollisionTriggered() && (hyperCollisionMode == "left" || hyperCollisionMode == "right")
+                if (sideModeActive) {
+                    val sw = hyperSideWidthDp
+                    val sh = hyperSideHeightDp
+                    val touchH = if (currentWindowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) sh else (sh + 14).coerceAtLeast(36)
+                    rootContainer.pillVisualHeightPx = if (touchH > sh) dpF(sh.toFloat()) else 0f
+                    rootContainer.alignPillTop = true
+                    if (unread != null) {
+                        val dotDp = (minOf(sw, sh) * 0.34f).toInt().coerceIn(6, 12)
+                        val dotPx = dp(dotDp)
+                        contentHolder.addView(
+                            View(this).apply {
+                                background = GradientDrawable().apply {
+                                    shape = GradientDrawable.OVAL
+                                    setColor(safeParseColor(unread.colorHex, Color.parseColor("#E5732D")))
+                                }
+                            },
+                            FrameLayout.LayoutParams(dotPx, dotPx, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                                topMargin = dp(((sh - dotDp) / 2).coerceAtLeast(1))
+                            }
+                        )
                     }
-                    contentHolder.addView(
-                        dot,
-                        FrameLayout.LayoutParams(
-                            dotPx,
-                            dotPx,
-                            if (widthScale < 45) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
-                        ).apply {
-                            if (widthScale >= 45) leftMargin = dp(10)
+                    val sideSign = if (hyperCollisionMode == "left") -1 else 1
+                    val sideR = (minOf(sw, sh) / 2f) * (hyperSideRadiusPct / 100f)
+                    animateWindowSize(dp(sw), dp(touchH), dp(sideSign * hyperSideOffsetXDp), dp(hyperSideOffsetYDp), dpF(sideR), animate)
+                } else {
+                    val visualW = (142 * (widthScale / 100f)).toInt().coerceAtLeast(36)
+                    val visualH = (28 * (heightScale / 100f)).toInt().coerceAtLeast(14)
+                    val extraLip = if (currentWindowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) 0 else 18
+                    val touchH = (visualH + extraLip).coerceAtLeast(if (extraLip > 0) 44 else visualH)
+                    rootContainer.pillVisualHeightPx = if (touchH > visualH) dpF(visualH.toFloat()) else 0f
+                    rootContainer.alignPillTop = true
+                    if (unread != null) {
+                        val dotPx = dp(if (visualH < 20) 6 else 10)
+                        val dot = View(this).apply {
+                            background = GradientDrawable().apply {
+                                shape = GradientDrawable.OVAL
+                                setColor(safeParseColor(unread.colorHex, Color.parseColor("#E5732D")))
+                            }
                         }
-                    )
+                        contentHolder.addView(
+                            dot,
+                            FrameLayout.LayoutParams(
+                                dotPx,
+                                dotPx,
+                                if (widthScale < 45) Gravity.TOP or Gravity.CENTER_HORIZONTAL else Gravity.TOP or Gravity.START
+                            ).apply {
+                                topMargin = dp(((visualH - (if (visualH < 20) 6 else 10)) / 2).coerceAtLeast(1))
+                                if (widthScale >= 45) leftMargin = dp(10)
+                            }
+                        )
+                    }
+                    val targetY = if (mountStyle == "top-attached") 0 else dp(offsetY.coerceAtLeast(0))
+                    animateWindowSize(dp(visualW), dp(touchH), dp(offsetX), targetY, dpF(getShapeRadiusDp("collapsed")), animate)
                 }
-                val targetY = effectiveTargetY(isTop = mountStyle == "top-attached")
-                animateWindowSize(dp(visualW), dp(touchH), dp(offsetX), targetY, dpF(getShapeRadiusDp("collapsed")), animate)
             }
         }
     }
@@ -1258,12 +1388,104 @@ class IslandOverlayService : Service() {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         outer.addView(controls)
 
+        // User quick app shortcuts inside expanded island
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val scRaw = prefs.getString("shortcutsJson", null)
+            val scPairs = mutableListOf<Triple<String, String, String>>()
+            if (!scRaw.isNullOrEmpty()) {
+                val arr = JSONArray(scRaw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    if (o.optBoolean("showInPanel", true)) {
+                        scPairs.add(Triple(o.optString("label", "App"), o.optString("appName", ""), o.optString("color", "#E5732D")))
+                    }
+                }
+            } else {
+                IslandDefaults.DEFAULT_SHORTCUTS.filter { it.showInPanel }.forEach {
+                    scPairs.add(Triple(it.label, it.appName, it.colorHex))
+                }
+            }
+            if (scPairs.isNotEmpty()) {
+                val scRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 0, 0, dp(8))
+                }
+                scPairs.take(4).forEachIndexed { idx, (lbl, app, hex) ->
+                    scRow.addView(TextView(this).apply {
+                        text = lbl
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        textSize = 10f
+                        setTextColor(Color.WHITE)
+                        setTypeface(typeface, Typeface.BOLD)
+                        setPadding(dp(6), dp(6), dp(6), dp(6))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dpF(10f)
+                            val c = safeParseColor(hex, Color.parseColor("#E5732D"))
+                            setColor(Color.argb(65, Color.red(c), Color.green(c), Color.blue(c)))
+                            setStroke(dp(1), Color.argb(140, Color.red(c), Color.green(c), Color.blue(c)))
+                        }
+                        setOnClickListener {
+                            collapseIsland(clearPending = false)
+                            if (app.lowercase(Locale.ROOT).contains("linterna")) toggleTorch()
+                            else if (!launchAppByName(app.ifEmpty { lbl })) {
+                                Toast.makeText(this@IslandOverlayService, "No encontré $lbl", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < minOf(scPairs.size, 4) - 1) rightMargin = dp(5)
+                    })
+                }
+                outer.addView(scRow)
+            }
+            // Pending reminder / latest note strip
+            val remRaw = prefs.getString("remindersJson", null)
+            var topRemTitle: String? = null
+            if (!remRaw.isNullOrEmpty()) {
+                val rArr = JSONArray(remRaw)
+                for (i in 0 until rArr.length()) {
+                    val o = rArr.getJSONObject(i)
+                    if (!o.optBoolean("completed", false)) {
+                        topRemTitle = "${o.optString("dueTime", "")} · ${o.optString("title", "")}".trim(' ', '·')
+                        break
+                    }
+                }
+            }
+            val notesRaw = prefs.getString("quickNotesJson", null)
+            var topNote: String? = null
+            if (!notesRaw.isNullOrEmpty()) {
+                val nArr = JSONArray(notesRaw)
+                if (nArr.length() > 0) topNote = nArr.getJSONObject(0).optString("text", "")
+            }
+            if (!topRemTitle.isNullOrEmpty() || !topNote.isNullOrEmpty()) {
+                outer.addView(TextView(this).apply {
+                    text = if (!topRemTitle.isNullOrEmpty()) "Tarea: $topRemTitle" else "Nota: $topNote"
+                    maxLines = 1
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    textSize = 10.5f
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(10f)
+                        setColor(Color.parseColor("#24FFFFFF"))
+                    }
+                    setOnClickListener {
+                        collapseIsland(clearPending = false)
+                        startActivity(Intent(this@IslandOverlayService, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                })
+            }
+        } catch (_: Exception) {
+        }
+
         if (history.isEmpty()) {
             outer.addView(TextView(this).apply {
-                text = "Sin notificaciones. Toca afuera o en la isla para cerrar."
+                text = "Sin notificaciones. Toca afuera para cerrar."
                 setTextColor(Color.parseColor("#94A3B8"))
                 textSize = 11f
-                setPadding(0, dp(6), 0, dp(4))
+                setPadding(0, dp(4), 0, dp(2))
             })
             return outer
         }
@@ -1930,6 +2152,7 @@ class IslandOverlayService : Service() {
         var isVoiceListening: Boolean = false
         var haloPulse: Float = 0f
         var pillVisualHeightPx: Float = 0f
+        var alignPillTop: Boolean = true
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -1952,11 +2175,21 @@ class IslandOverlayService : Service() {
         override fun dispatchDraw(canvas: Canvas) {
             val inset = borderStrokePx / 2f
             val usePillH = pillVisualHeightPx > 0f && pillVisualHeightPx < height
-            val topY = if (usePillH && !isTopAttached) (height - pillVisualHeightPx) / 2f else if (isTopAttached) -borderStrokePx else inset
-            val botY = if (usePillH && !isTopAttached) topY + pillVisualHeightPx else if (usePillH) pillVisualHeightPx else height - inset
+            val topY = when {
+                isTopAttached -> -borderStrokePx
+                usePillH && alignPillTop -> inset
+                usePillH -> (height - pillVisualHeightPx) / 2f
+                else -> inset
+            }
+            val botY = when {
+                usePillH -> topY + pillVisualHeightPx
+                else -> height - inset
+            }
             rect.set(inset, topY.coerceAtLeast(if (isTopAttached) -borderStrokePx else inset), width - inset, botY.coerceAtMost(height - inset))
-            val topR = if (isTopAttached) 0f else cornerRadiusPx
-            val radii = floatArrayOf(topR, topR, topR, topR, cornerRadiusPx, cornerRadiusPx, cornerRadiusPx, cornerRadiusPx)
+            val maxR = minOf(rect.width(), rect.height()) / 2f
+            val r = cornerRadiusPx.coerceIn(0f, maxR)
+            val topR = if (isTopAttached) 0f else r
+            val radii = floatArrayOf(topR, topR, topR, topR, r, r, r, r)
             path.reset()
             path.addRoundRect(rect, radii, Path.Direction.CW)
 
@@ -1976,8 +2209,10 @@ class IslandOverlayService : Service() {
                 canvas.drawPath(path, glowPaint)
             }
 
+            // Explicit filled roundRect guarantees background color paints identically across HyperOS GPUs
+            bgPaint.shader = null
             bgPaint.color = bgFillColor
-            canvas.drawPath(path, bgPaint)
+            canvas.drawRoundRect(rect, r, r, bgPaint)
 
             val save = canvas.save()
             canvas.clipPath(path)
@@ -1989,10 +2224,10 @@ class IslandOverlayService : Service() {
                 when (borderMode) {
                     "rgb", "aurora" -> {
                         val shader = SweepGradient(
-                            width / 2f, height / 2f,
+                            rect.centerX(), rect.centerY(),
                             if (borderMode == "rgb") rgbColors else auroraColors, null
                         )
-                        shaderMatrix.setRotate(spinAngle, width / 2f, height / 2f)
+                        shaderMatrix.setRotate(spinAngle, rect.centerX(), rect.centerY())
                         shader.setLocalMatrix(shaderMatrix)
                         borderPaint.shader = shader
                         borderPaint.alpha = 255
@@ -2015,6 +2250,7 @@ class IslandOverlayService : Service() {
 
     companion object {
         @Volatile var isRunning: Boolean = false
+        @Volatile var liveInstance: IslandOverlayService? = null
         const val PREFS_NAME = "isla_note_prefs"
         const val ACTION_INCOMING_NOTIF = "com.islanote.overlay.ACTION_INCOMING_NOTIF"
         const val ACTION_RELOAD_PREFS = "com.islanote.overlay.ACTION_RELOAD_PREFS"

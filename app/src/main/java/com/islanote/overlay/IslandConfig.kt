@@ -6,11 +6,37 @@ data class AppTagRule(
     val tagName: String,
     val colorHex: String,
     val style: String, // "expanded" | "border-only" | "dot-only" | "silent"
-    val enabled: Boolean
+    val enabled: Boolean,
+    val pkg: String = ""
+)
+
+data class TagDefault(
+    val id: String,
+    val name: String,
+    val colorHex: String,
+    val style: String
+)
+
+data class ShortcutDefault(
+    val id: String,
+    val label: String,
+    val appName: String,
+    val colorHex: String,
+    val actionType: String,
+    val showInPanel: Boolean
+)
+
+data class ReminderDefault(
+    val id: String,
+    val title: String,
+    val notes: String,
+    val dueTime: String,
+    val priority: String,
+    val completed: Boolean
 )
 
 object IslandDefaults {
-    const val SHAPE = "capsule" // capsule | squircle | hyperbar | split
+    const val SHAPE = "capsule" // capsule | hyperbar
     const val MOUNT_STYLE = "floating" // floating | top-attached
     const val ANIMATION_PRESET = "elastic" // spring | elastic | liquid | pulse | instant
 
@@ -105,6 +131,29 @@ object IslandDefaults {
             style = "expanded",
             enabled = true
         )
+    )
+
+    val DEFAULT_TAGS: List<TagDefault> = listOf(
+        TagDefault("tag-trabajo", "Trabajo", "#2563EB", "expanded"),
+        TagDefault("tag-social", "Social", "#25D366", "expanded"),
+        TagDefault("tag-finanzas", "Finanzas", "#D97706", "expanded"),
+        TagDefault("tag-multimedia", "Multimedia", "#E1306C", "expanded"),
+        TagDefault("tag-sistema", "Sistema", "#FF6900", "expanded")
+    )
+
+    val DEFAULT_SHORTCUTS: List<ShortcutDefault> = listOf(
+        ShortcutDefault("sc-wa", "WhatsApp", "WhatsApp", "#25D366", "app", false),
+        ShortcutDefault("sc-cam", "Cámara 200MP", "Cámara Leica", "#FF6900", "app", false),
+        ShortcutDefault("sc-torch", "Linterna", "Control rápido", "#F59E0B", "toggle", false),
+        ShortcutDefault("sc-music", "Spotify", "Spotify", "#1DB954", "app", false),
+        ShortcutDefault("sc-wallet", "Cartera NFC", "Google Wallet", "#2563EB", "app", false),
+        ShortcutDefault("sc-mail", "Gmail", "Gmail", "#EA4335", "app", false)
+    )
+
+    val DEFAULT_REMINDERS: List<ReminderDefault> = listOf(
+        ReminderDefault("rem-1", "Revisar entrega de proyecto", "Enviar confirmación al equipo antes del cierre.", "17:30", "alta", true),
+        ReminderDefault("rem-2", "Pagar factura de telefonía 5G", "Usar acceso rápido de Banca Móvil.", "19:00", "media", false),
+        ReminderDefault("rem-3", "Respaldo semanal de ajustes", "Exportar JSON actualizado de Isla Note.", "21:15", "baja", true)
     )
 }
 
