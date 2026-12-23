@@ -22,7 +22,7 @@ object IslandDefaults {
     const val BANNER_DURATION_SEC = 3
 
     const val IDLE_BORDER_MODE = "breathing" // off | solid | rgb | breathing | aurora
-    const val IDLE_BORDER_COLOR = "#3A5AF8"
+    const val IDLE_BORDER_COLOR = "#38BDF8"
     const val NOTIFY_OVERRIDE_BORDER = true
     const val ADAPTIVE_APP_COLOR = true
 
@@ -30,6 +30,7 @@ object IslandDefaults {
     const val OFFSET_Y_DP = 5
     const val WIDTH_SCALE = 80
     const val HEIGHT_SCALE = 100
+    const val AVOID_HYPER_ISLAND = true
 
     const val POWER_SAVER_MANUAL = true
     const val AMOLED_BLACK_IN_SAVER = true

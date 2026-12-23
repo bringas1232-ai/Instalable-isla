@@ -37,6 +37,7 @@ class IslandNotificationListener : NotificationListenerService() {
                 ACTION_DISMISS_NOTIF -> {
                     val key = intent.getStringExtra(EXTRA_KEY) ?: return
                     replyTargets.remove(key)
+                    contentIntents.remove(key)
                     try {
                         cancelNotification(key)
                     } catch (_: Exception) {
@@ -77,6 +78,7 @@ class IslandNotificationListener : NotificationListenerService() {
             }
         } catch (_: Exception) {
         }
+        notifyXiaomiIslandState()
     }
 
     override fun onDestroy() {
@@ -90,6 +92,7 @@ class IslandNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        notifyXiaomiIslandState()
         forwardNotification(sbn, popBanner = true)
     }
 
@@ -146,6 +149,64 @@ class IslandNotificationListener : NotificationListenerService() {
         if (sbn == null) return
         replyTargets.remove(sbn.key)
         contentIntents.remove(sbn.key)
+        notifyXiaomiIslandState()
+    }
+
+    private fun isXiaomiIslandNotification(sbn: StatusBarNotification): Boolean {
+        val pkg = sbn.packageName ?: return false
+        if (pkg == packageName) return false
+        val notif = sbn.notification ?: return false
+        val extras = notif.extras
+        if (extras != null) {
+            try {
+                for (k in extras.keySet()) {
+                    val lk = k.lowercase(Locale.ROOT)
+                    if (lk.contains("miui.focus") || lk.contains("hyperisland") || lk.contains("miui_island") || lk.contains("focus.param")) {
+                        return true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val cat = notif.category
+        val isOngoingOrLive = sbn.isOngoing || (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (isOngoingOrLive) {
+            if (cat == Notification.CATEGORY_CALL ||
+                cat == Notification.CATEGORY_ALARM ||
+                cat == Notification.CATEGORY_STOPWATCH ||
+                cat == Notification.CATEGORY_NAVIGATION ||
+                cat == Notification.CATEGORY_TRANSPORT
+            ) {
+                return true
+            }
+            if (XIAOMI_ISLAND_PACKAGES.contains(pkg) || IslandDefaults.EXCLUDED_PACKAGES.contains(pkg)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun detectXiaomiIslandActive(): Boolean {
+        return try {
+            val list = activeNotifications ?: return false
+            list.any { isXiaomiIslandNotification(it) }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun notifyXiaomiIslandState() {
+        val active = detectXiaomiIslandActive()
+        if (active == lastXiaomiIslandActive) return
+        lastXiaomiIslandActive = active
+        if (!IslandOverlayService.isRunning) return
+        try {
+            startService(Intent(this, IslandOverlayService::class.java).apply {
+                action = IslandOverlayService.ACTION_XIAOMI_ISLAND_STATE
+                putExtra("active", active)
+            })
+        } catch (_: Exception) {
+        }
     }
 
     private fun findReplyTarget(notification: Notification): ReplyActionTarget? {
@@ -202,6 +263,21 @@ class IslandNotificationListener : NotificationListenerService() {
         const val EXTRA_POP_BANNER = "popBanner"
         const val EXTRA_REPLY_TEXT = "replyText"
 
+        @Volatile var lastXiaomiIslandActive: Boolean = false
+        private val XIAOMI_ISLAND_PACKAGES = setOf(
+            "com.android.incallui",
+            "com.google.android.dialer",
+            "com.android.deskclock",
+            "com.android.soundrecorder",
+            "com.miui.screenrecorder",
+            "com.spotify.music",
+            "com.google.android.apps.maps",
+            "com.miui.securitycenter",
+            "com.miui.player"
+        )
+
+        fun isXiaomiIslandActive(): Boolean = instance?.detectXiaomiIslandActive() ?: false
+
         fun replyDirectly(key: String, text: String) {
             instance?.sendInlineReply(key, text)
         }
@@ -209,6 +285,7 @@ class IslandNotificationListener : NotificationListenerService() {
         fun dismissDirectly(key: String) {
             instance?.let {
                 it.replyTargets.remove(key)
+                it.contentIntents.remove(key)
                 try { it.cancelNotification(key) } catch (_: Exception) {}
             }
         }

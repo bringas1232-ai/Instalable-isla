@@ -37,6 +37,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import org.json.JSONArray
+import java.text.Normalizer
 import java.util.Locale
 import android.os.BatteryManager
 import android.os.Build
@@ -118,9 +119,19 @@ class IslandOverlayService : Service() {
     private var voiceEnabled = VoiceDefaults.ENABLED
     private var voiceWakeWord = VoiceDefaults.WAKE_WORD
     private var voiceWakeEnabled = VoiceDefaults.WAKE_WORD_ENABLED
+    private var voiceStrictNoiseFilter = true
     private var voiceGender = VoiceDefaults.VOICE_GENDER
     private val voiceCommands = mutableListOf<VoiceCmdDefault>()
     private var haloAnimator: ValueAnimator? = null
+    private var wakeRetryRunnable: Runnable? = null
+
+    // Xiaomi HyperOS native island collision state
+    private var avoidHyperIsland = IslandDefaults.AVOID_HYPER_ISLAND
+    private var hyperCollisionMode = "hide" // "hide" | "offset"
+    private var hyperCollisionOffsetDp = 46
+    private var xiaomiIslandActive = false
+    private var testCollisionActive = false
+    private var testCollisionRunnable: Runnable? = null
 
     // Horizontal draggable bubble / top-bar state
     private var hMode = "camera" // camera | bubble | top-bar
@@ -158,6 +169,11 @@ class IslandOverlayService : Service() {
     private val appPollRunnable = object : Runnable {
         override fun run() {
             pollForegroundAppColor()
+            val detected = IslandNotificationListener.isXiaomiIslandActive()
+            if (detected != xiaomiIslandActive && !testCollisionActive) {
+                xiaomiIslandActive = detected
+                applyXiaomiCollisionVisuals()
+            }
             handler.postDelayed(this, 1400L)
         }
     }
@@ -193,7 +209,7 @@ class IslandOverlayService : Service() {
         renderState(animate = false)
         handler.postDelayed(appPollRunnable, 1400L)
         if (voiceEnabled && voiceWakeEnabled) {
-            handler.postDelayed({ startWakeListeningLoop() }, 1800L)
+            scheduleWakeListening(2200L)
         }
     }
 
@@ -206,14 +222,44 @@ class IslandOverlayService : Service() {
             ACTION_RELOAD_PREFS -> {
                 loadSavedPreferences()
                 loadVoicePreferences()
+                intent?.getStringExtra("bgColorHex")?.let { directHex ->
+                    if (Regex("^#[0-9a-fA-F]{6}$").matches(directHex)) {
+                        bgColorHex = directHex.uppercase(Locale.ROOT)
+                    }
+                }
                 if (!adaptiveAppColorEnabled) {
                     adaptiveAppColorHex = null
                     lastForegroundPkg = null
                 }
-                if (voiceEnabled && voiceWakeEnabled) startWakeListeningLoop() else stopWakeListeningLoop()
+                if (voiceEnabled && voiceWakeEnabled) {
+                    scheduleWakeListening(1800L)
+                } else {
+                    stopWakeListeningLoop()
+                }
                 recomputePowerSaver()
                 restartSpinSpeed()
+                applyXiaomiCollisionVisuals()
                 renderState(animate = false)
+            }
+            ACTION_XIAOMI_ISLAND_STATE -> {
+                val active = intent?.getBooleanExtra("active", false) ?: false
+                if (!testCollisionActive && active != xiaomiIslandActive) {
+                    xiaomiIslandActive = active
+                    applyXiaomiCollisionVisuals()
+                }
+            }
+            ACTION_TEST_COLLISION -> {
+                testCollisionRunnable?.let { handler.removeCallbacks(it) }
+                testCollisionActive = true
+                xiaomiIslandActive = true
+                applyXiaomiCollisionVisuals()
+                val r = Runnable {
+                    testCollisionActive = false
+                    xiaomiIslandActive = IslandNotificationListener.isXiaomiIslandActive()
+                    applyXiaomiCollisionVisuals()
+                }
+                testCollisionRunnable = r
+                handler.postDelayed(r, 5000L)
             }
             ACTION_RESET_H -> {
                 hMode = "camera"
@@ -223,12 +269,10 @@ class IslandOverlayService : Service() {
                 renderState(animate = true)
             }
             ACTION_EXPAND_TOGGLE -> {
-                if (isExpanded || activeBanner != null) {
+                if (isExpanded) {
                     collapseIsland(clearPending = true)
                 } else {
-                    if (hasUnread()) pendingAckOnCollapse = true
-                    isExpanded = true
-                    renderState(animate = true)
+                    openExpandedPanel()
                 }
             }
             ACTION_INCOMING_NOTIF -> intent?.let { handleIncomingNotification(it) }
@@ -239,6 +283,8 @@ class IslandOverlayService : Service() {
     override fun onDestroy() {
         isRunning = false
         currentBannerRunnable?.let { handler.removeCallbacks(it) }
+        testCollisionRunnable?.let { handler.removeCallbacks(it) }
+        wakeRetryRunnable?.let { handler.removeCallbacks(it) }
         handler.removeCallbacks(appPollRunnable)
         stopManualVoice()
         stopWakeListeningLoop()
@@ -326,11 +372,31 @@ class IslandOverlayService : Service() {
         hMode = p.getString("hMode", "camera") ?: "camera"
         hBubbleX = p.getInt("hBubbleX", 10)
         hBubbleY = p.getInt("hBubbleY", 120)
+        avoidHyperIsland = p.getBoolean("avoidHyperIsland", IslandDefaults.AVOID_HYPER_ISLAND)
+        hyperCollisionMode = p.getString("hyperCollisionMode", "hide") ?: "hide"
+        hyperCollisionOffsetDp = p.getInt("hyperCollisionOffsetDp", 46).coerceIn(28, 96)
         manualPowerSaver = p.getBoolean("manualPowerSaver", IslandDefaults.POWER_SAVER_MANUAL)
         amoledInSaver = p.getBoolean("amoledInSaver", IslandDefaults.AMOLED_BLACK_IN_SAVER)
         autoSaverEnabled = p.getBoolean("autoSaverEnabled", IslandDefaults.AUTO_SAVER_ENABLED)
         autoSaverTrigger = p.getString("autoSaverTrigger", IslandDefaults.AUTO_SAVER_TRIGGER) ?: IslandDefaults.AUTO_SAVER_TRIGGER
         lowBatteryThreshold = p.getInt("lowBatteryThreshold", IslandDefaults.LOW_BATTERY_THRESHOLD)
+    }
+
+    private fun isCollisionTriggered(): Boolean = avoidHyperIsland && (xiaomiIslandActive || testCollisionActive)
+
+    private fun applyXiaomiCollisionVisuals() {
+        if (!::rootContainer.isInitialized) return
+        if (isCollisionTriggered() && hyperCollisionMode == "hide" && !isExpanded && !typingActive) {
+            rootContainer.visibility = View.GONE
+            setBackdropActive(false)
+            stopWakeListeningLoop()
+        } else {
+            rootContainer.visibility = View.VISIBLE
+            renderState(animate = true)
+            if (voiceEnabled && voiceWakeEnabled && !isVoiceListening) {
+                scheduleWakeListening(2500L)
+            }
+        }
     }
 
     private fun loadLauncherPackages() {
@@ -474,10 +540,11 @@ class IslandOverlayService : Service() {
 
         // 2. Add the Dynamic Island container ONCE permanently on top
         rootContainer = IslandFrameView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
             clipChildren = false
             clipToPadding = false
             isClickable = true
-            isFocusable = true
+            isFocusable = false
         }
         contentHolder = FrameLayout(this).apply {
             isClickable = false
@@ -497,8 +564,8 @@ class IslandOverlayService : Service() {
         var origWinY = 0
         var draggingH = false
 
-        rootContainer.setOnTouchListener { _, event ->
-            if (!isLandscape || isExpanded || activeBanner != null || typingActive) {
+        rootContainer.setOnTouchListener { v, event ->
+            if (isExpanded || activeBanner != null || typingActive) {
                 return@setOnTouchListener false
             }
             when (event.actionMasked) {
@@ -508,13 +575,15 @@ class IslandOverlayService : Service() {
                     origWinX = layoutParams.x
                     origWinY = layoutParams.y
                     draggingH = false
-                    false
+                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90).start()
+                    true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
-                    if (!draggingH && hypot(dx.toDouble(), dy.toDouble()) > dp(10)) {
+                    if (isLandscape && !draggingH && hypot(dx.toDouble(), dy.toDouble()) > dp(10)) {
                         draggingH = true
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
                         hMode = "bubble"
                         layoutParams.gravity = Gravity.TOP or Gravity.START
                         if (origWinX == 0 && origWinY == 0) {
@@ -533,9 +602,10 @@ class IslandOverlayService : Service() {
                         hBubbleY = ny
                         try { windowManager.updateViewLayout(rootContainer, layoutParams) } catch (_: Exception) {}
                         true
-                    } else false
+                    } else true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
                     if (draggingH) {
                         draggingH = false
                         val dm = resources.displayMetrics
@@ -553,43 +623,66 @@ class IslandOverlayService : Service() {
                             .putInt("hBubbleY", hBubbleY)
                             .apply()
                         renderState(animate = true)
-                        true
-                    } else false
+                    } else {
+                        val dist = hypot((event.rawX - downRawX).toDouble(), (event.rawY - downRawY).toDouble())
+                        if (dist <= dp(18)) {
+                            v.performClick()
+                            openExpandedPanel()
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    draggingH = false
+                    true
                 }
                 else -> false
             }
         }
 
-        rootContainer.setOnClickListener {
-            if (!isExpanded && activeBanner == null) {
-                if (hasUnread()) pendingAckOnCollapse = true
-                isExpanded = true
-                renderState(animate = true)
-            } else if (!typingActive) {
-                collapseIsland(clearPending = true)
-            }
-        }
-
         layoutParams = WindowManager.LayoutParams(
             dp(142),
-            dp(30),
+            dp(34),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = dp(offsetX)
-            y = if (mountStyle == "top-attached") 0 else dp(offsetY)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            y = effectiveTargetY(isTop = mountStyle == "top-attached")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
 
         windowManager.addView(rootContainer, layoutParams)
+    }
+
+    private fun effectiveTargetY(isTop: Boolean): Int {
+        val base = if (isTop) 0 else dp(offsetY.coerceAtLeast(0))
+        return if (!isLandscape && isCollisionTriggered() && hyperCollisionMode == "offset") {
+            base + dp(hyperCollisionOffsetDp)
+        } else base
+    }
+
+    private fun openExpandedPanel() {
+        currentBannerRunnable?.let { handler.removeCallbacks(it) }
+        morphAnimator?.cancel()
+        typingActive = false
+        setOverlayFocusable(false)
+        if (hasUnread()) pendingAckOnCollapse = true
+        activeBanner = null
+        voicePanelOpen = false
+        isExpanded = true
+        rootContainer.visibility = View.VISIBLE
+        renderState(animate = true)
     }
 
     private fun setBackdropActive(active: Boolean) {
@@ -939,32 +1032,36 @@ class IslandOverlayService : Service() {
         val banner = activeBanner
         when {
             isExpanded -> {
+                rootContainer.pillVisualHeightPx = 0f
                 setBackdropActive(true)
                 contentHolder.addView(buildExpandedPanel())
                 val targetW = dp(if (mountStyle == "top-attached") 336 else 322)
-                val targetH = dp(if (history.isEmpty()) 172 else 340)
-                val targetY = if (mountStyle == "top-attached") 0 else dp(offsetY)
+                val targetH = dp(if (history.isEmpty()) 182 else 348)
+                val targetY = effectiveTargetY(isTop = mountStyle == "top-attached")
                 animateWindowSize(targetW, targetH, 0, targetY, dpF(getShapeRadiusDp("expanded")), animate)
             }
             banner != null -> {
+                rootContainer.pillVisualHeightPx = 0f
                 setBackdropActive(true)
                 contentHolder.addView(buildIncomingBanner(banner))
-                val targetW = dp(if (mountStyle == "top-attached") 304 else 274)
-                val targetH = dp(122)
-                val targetY = if (mountStyle == "top-attached") 0 else dp(offsetY)
+                val targetW = dp(if (mountStyle == "top-attached") 304 else 278)
+                val targetH = dp(126)
+                val targetY = effectiveTargetY(isTop = mountStyle == "top-attached")
                 animateWindowSize(targetW, targetH, 0, targetY, dpF(getShapeRadiusDp("notif")), animate)
             }
             else -> {
                 setBackdropActive(false)
                 val unread = latestUnread()
-                val visualW = (142 * (widthScale / 100f)).toInt().coerceAtLeast(24)
+                val visualW = (142 * (widthScale / 100f)).toInt().coerceAtLeast(36)
                 val visualH = (28 * (heightScale / 100f)).toInt().coerceAtLeast(14)
+                val touchH = visualH.coerceAtLeast(36)
+                rootContainer.pillVisualHeightPx = if (touchH > visualH) dpF(visualH.toFloat()) else 0f
                 if (unread != null) {
                     val dotPx = dp(if (visualH < 20) 6 else 10)
                     val dot = View(this).apply {
                         background = GradientDrawable().apply {
                             shape = GradientDrawable.OVAL
-                            setColor(safeParseColor(unread.colorHex, Color.parseColor("#FF6900")))
+                            setColor(safeParseColor(unread.colorHex, Color.parseColor("#E5732D")))
                         }
                     }
                     contentHolder.addView(
@@ -978,8 +1075,8 @@ class IslandOverlayService : Service() {
                         }
                     )
                 }
-                val targetY = if (mountStyle == "top-attached") 0 else dp(offsetY)
-                animateWindowSize(dp(visualW), dp(visualH), dp(offsetX), targetY, dpF(getShapeRadiusDp("collapsed")), animate)
+                val targetY = effectiveTargetY(isTop = mountStyle == "top-attached")
+                animateWindowSize(dp(visualW), dp(touchH), dp(offsetX), targetY, dpF(getShapeRadiusDp("collapsed")), animate)
             }
         }
     }
@@ -1341,6 +1438,7 @@ class IslandOverlayService : Service() {
         voiceEnabled = p.getBoolean("voiceEnabled", VoiceDefaults.ENABLED)
         voiceWakeWord = p.getString("voiceWakeWord", VoiceDefaults.WAKE_WORD) ?: VoiceDefaults.WAKE_WORD
         voiceWakeEnabled = p.getBoolean("voiceWakeEnabled", VoiceDefaults.WAKE_WORD_ENABLED)
+        voiceStrictNoiseFilter = p.getBoolean("voiceStrictNoiseFilter", true)
         voiceGender = p.getString("voiceGender", VoiceDefaults.VOICE_GENDER) ?: VoiceDefaults.VOICE_GENDER
         voiceCommands.clear()
         val raw = p.getString("voiceCommandsJson", null)
@@ -1433,7 +1531,7 @@ class IslandOverlayService : Service() {
                     override fun onError(error: Int) {
                         voiceStatusText = "No se escuchó. Toca una sugerencia."
                         setListeningHalo(false)
-                        if (voiceEnabled && voiceWakeEnabled) handler.postDelayed({ startWakeListeningLoop() }, 1200L)
+                        if (voiceEnabled && voiceWakeEnabled) scheduleWakeListening(2800L)
                         renderState(animate = false)
                     }
                     override fun onResults(results: Bundle?) {
@@ -1441,7 +1539,7 @@ class IslandOverlayService : Service() {
                         val text = list?.firstOrNull().orEmpty()
                         setListeningHalo(false)
                         if (text.isNotEmpty()) executeVoiceCommand(text)
-                        if (voiceEnabled && voiceWakeEnabled) handler.postDelayed({ startWakeListeningLoop() }, 1400L)
+                        if (voiceEnabled && voiceWakeEnabled) scheduleWakeListening(2800L)
                         renderState(animate = false)
                     }
                     override fun onPartialResults(partialResults: Bundle?) {}
@@ -1471,9 +1569,29 @@ class IslandOverlayService : Service() {
         setListeningHalo(false)
     }
 
-    private fun startWakeListeningLoop() {
+    private fun normalizeVoiceText(raw: String): String {
+        val noAccents = Normalizer.normalize(raw.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("[\\p{InCombiningDiacriticalMarks}]"), "")
+        return noAccents.replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun scheduleWakeListening(delayMs: Long) {
+        wakeRetryRunnable?.let { handler.removeCallbacks(it) }
         if (!voiceEnabled || !voiceWakeEnabled || !hasMicPermission() || isVoiceListening) return
+        val r = Runnable { startWakeListeningLoop() }
+        wakeRetryRunnable = r
+        handler.postDelayed(r, delayMs)
+    }
+
+    private fun startWakeListeningLoop() {
+        if (!isRunning || !voiceEnabled || !voiceWakeEnabled || !hasMicPermission() || isVoiceListening) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isInteractive || (isCollisionTriggered() && hyperCollisionMode == "hide")) {
+            scheduleWakeListening(5000L)
+            return
+        }
         try {
+            wakeRecognizer?.cancel()
             wakeRecognizer?.destroy()
             wakeRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
@@ -1483,22 +1601,42 @@ class IslandOverlayService : Service() {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
-                        if (voiceEnabled && voiceWakeEnabled) {
-                            handler.postDelayed({ startWakeListeningLoop() }, 1600L)
+                        val backoff = when (error) {
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 6000L
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 3200L
+                            else -> 4000L
                         }
+                        scheduleWakeListening(backoff)
                     }
                     override fun onResults(results: Bundle?) {
-                        val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()?.lowercase()?.trim().orEmpty()
-                        val wake = voiceWakeWord.lowercase().trim()
-                        if (wake.isNotEmpty() && spoken.contains(wake)) {
-                            setListeningHalo(true)
-                            executeVoiceCommand(spoken)
-                            handler.postDelayed({ setListeningHalo(false) }, 1600L)
+                        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                        val rawSpoken = list?.firstOrNull().orEmpty()
+                        val confidence = if (scores != null && scores.isNotEmpty()) scores[0] else -1f
+                        val minConfidence = if (voiceStrictNoiseFilter) 0.72f else 0.56f
+                        val confidenceOk = confidence < 0f || confidence >= minConfidence
+
+                        val spokenNorm = normalizeVoiceText(rawSpoken)
+                        val wakeNorm = normalizeVoiceText(voiceWakeWord)
+                        val wakeMatched = wakeNorm.length >= 2 &&
+                            Regex("\\b${Regex.escape(wakeNorm)}\\b").containsMatchIn(spokenNorm)
+
+                        // Anti-noise guard: require exact whole-word wake name + confidence + real command phrase!
+                        if (confidenceOk && wakeMatched) {
+                            val afterWake = spokenNorm.replace(Regex("\\b${Regex.escape(wakeNorm)}\\b"), " ").trim()
+                            val hasCommand = voiceCommands.any { cmd ->
+                                val pn = normalizeVoiceText(cmd.phrase)
+                                pn.isNotEmpty() && afterWake.contains(pn)
+                            }
+                            if (hasCommand) {
+                                setListeningHalo(true)
+                                executeVoiceCommand(rawSpoken)
+                                handler.postDelayed({ setListeningHalo(false) }, 1600L)
+                            }
                         }
-                        if (voiceEnabled && voiceWakeEnabled) {
-                            handler.postDelayed({ startWakeListeningLoop() }, 1000L)
-                        }
+                        scheduleWakeListening(2800L)
                     }
                     override fun onPartialResults(partialResults: Bundle?) {}
                     override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -1507,14 +1645,19 @@ class IslandOverlayService : Service() {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-MX")
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
                 }
                 startListening(intent)
             }
         } catch (_: Exception) {
+            scheduleWakeListening(5000L)
         }
     }
 
     private fun stopWakeListeningLoop() {
+        wakeRetryRunnable?.let { handler.removeCallbacks(it) }
+        wakeRetryRunnable = null
         try {
             wakeRecognizer?.cancel()
             wakeRecognizer?.destroy()
@@ -1524,14 +1667,15 @@ class IslandOverlayService : Service() {
     }
 
     private fun executeVoiceCommand(rawText: String) {
-        val lower = rawText.lowercase().trim()
-        val wake = voiceWakeWord.lowercase().trim()
-        val stripped = if (wake.isNotEmpty() && lower.contains(wake)) {
-            lower.substringAfter(wake).trimStart(',', '.', ' ')
-        } else lower
+        val norm = normalizeVoiceText(rawText)
+        val wakeNorm = normalizeVoiceText(voiceWakeWord)
+        val stripped = if (wakeNorm.isNotEmpty() && Regex("\\b${Regex.escape(wakeNorm)}\\b").containsMatchIn(norm)) {
+            norm.replace(Regex("\\b${Regex.escape(wakeNorm)}\\b"), " ").replace(Regex("\\s+"), " ").trim()
+        } else norm
 
         val matched = voiceCommands.firstOrNull {
-            it.phrase.isNotEmpty() && (stripped.contains(it.phrase.lowercase()) || lower.contains(it.phrase.lowercase()))
+            val pn = normalizeVoiceText(it.phrase)
+            pn.isNotEmpty() && (stripped.contains(pn) || norm.contains(pn))
         }
         if (matched == null) {
             voiceStatusText = "No reconocí: “$rawText”"
@@ -1785,6 +1929,7 @@ class IslandOverlayService : Service() {
         var breathAlpha: Float = 1f
         var isVoiceListening: Boolean = false
         var haloPulse: Float = 0f
+        var pillVisualHeightPx: Float = 0f
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -1806,7 +1951,10 @@ class IslandOverlayService : Service() {
 
         override fun dispatchDraw(canvas: Canvas) {
             val inset = borderStrokePx / 2f
-            rect.set(inset, if (isTopAttached) -borderStrokePx else inset, width - inset, height - inset)
+            val usePillH = pillVisualHeightPx > 0f && pillVisualHeightPx < height
+            val topY = if (usePillH && !isTopAttached) (height - pillVisualHeightPx) / 2f else if (isTopAttached) -borderStrokePx else inset
+            val botY = if (usePillH && !isTopAttached) topY + pillVisualHeightPx else if (usePillH) pillVisualHeightPx else height - inset
+            rect.set(inset, topY.coerceAtLeast(if (isTopAttached) -borderStrokePx else inset), width - inset, botY.coerceAtMost(height - inset))
             val topR = if (isTopAttached) 0f else cornerRadiusPx
             val radii = floatArrayOf(topR, topR, topR, topR, cornerRadiusPx, cornerRadiusPx, cornerRadiusPx, cornerRadiusPx)
             path.reset()
@@ -1872,6 +2020,8 @@ class IslandOverlayService : Service() {
         const val ACTION_RELOAD_PREFS = "com.islanote.overlay.ACTION_RELOAD_PREFS"
         const val ACTION_EXPAND_TOGGLE = "com.islanote.overlay.ACTION_EXPAND_TOGGLE"
         const val ACTION_RESET_H = "com.islanote.overlay.ACTION_RESET_H"
+        const val ACTION_XIAOMI_ISLAND_STATE = "com.islanote.overlay.ACTION_XIAOMI_ISLAND_STATE"
+        const val ACTION_TEST_COLLISION = "com.islanote.overlay.ACTION_TEST_COLLISION"
         const val ACTION_STOP = "com.islanote.overlay.ACTION_STOP"
     }
 }
